@@ -71,6 +71,7 @@ class CodexExecSession extends Session {
     // are put ahead of whatever is there by then, and every attached client gets the
     // whole snapshot again.
     if (this.nativeId) this.seed();
+    this.openTodoStore();
   }
   async seed() {
     try {
@@ -107,6 +108,10 @@ class CodexExecSession extends Session {
   drain() {
     if (this.child || !this.queue.length || this.state.status === 'exited') return;
     const next = this.queue.shift();
+    // The user's todo edits since the last turn open this one (stripped from display),
+    // taken as the turn starts and dropped from pending only once the process is up.
+    const batch = this.todos.takeBatch();
+    if (batch.text) next.text = next.text + batch.text;
     const turnId = 'exec-' + (++this.turnSeq) + '-' + crypto.randomUUID().slice(0, 8);
     this.turnId = turnId;
     this.put({ id: 'user', type: 'userMessage', content: [{ type: 'text', text: next.text }] }, turnId, next.from);
@@ -122,6 +127,7 @@ class CodexExecSession extends Session {
     child.stdin.on('error', () => {});
     child.stdin.end(next.text);
     child.on('error', e => this.emit('stderr', { text: 'codex exec failed to start: ' + e.message }));
+    child.once('spawn', () => { if (batch.n) { if (!this.todos.ack(batch.n)) this.emit('stderr', { text: 'ccbb: todo state could not be saved; your todo edits may be sent again after a restart.' }); this.emitTodos(); } });
     // The turn's process groups, learnt while its commands are alive (see descendants).
     const watch = setInterval(() => { if (child.exitCode == null) descendants(child.pid, groups); }, WATCH_MS);
     child.on('close', (code, sig) => {
@@ -152,6 +158,9 @@ class CodexExecSession extends Session {
         this.emit('init', { state: this.state }); this.mux.notifyChange();
       }
     } else if (/^item\.(started|updated|completed)$/.test(e.type) && e.item) {
+      // exec's checklist has only a done flag; it feeds the same list a plan does.
+      if (e.item.type === 'todo_list' && Array.isArray(e.item.items) && this.todos.applyCodexPlan({
+        plan: e.item.items.map(x => ({ step: x.text || '', status: x.completed ? 'completed' : 'pending' })) })) this.emitTodos();
       this.put(appItem(e.item), turnId);
       if (e.type === 'item.started') { this.state.activity = e.item.type === 'command_execution' ? 'running' : 'working'; this.emitStatus(); }
     } else if (e.type === 'turn.completed' && e.usage) {

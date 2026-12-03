@@ -349,7 +349,7 @@ function toolResultLines(name, result, meta, width) {
 // The CLI shows a todo list as a checklist at the moment it is written, not as
 // the string "Todos have been modified successfully." — that string is all the
 // tool_result carries, so the list has to come off the tool INPUT.
-const TODO_MARK = { completed: A.green('☒'), in_progress: A.yellow('→'), pending: A.gray('☐') };
+const TODO_MARK = { completed: A.green('☒'), in_progress: A.yellow('→'), pending: A.gray('☐'), cancelled: A.gray('✕') };
 function renderTodos(todos, width) {
   return (todos || []).map(t => {
     const mark = TODO_MARK[t.status] || TODO_MARK.pending;
@@ -586,6 +586,9 @@ class TuiClient {
     this.toolEntries = new Map();   // tool_use id → its transcript entry
     this.pendingByIndex = new Map(); // "apiId|block index" → entry, while its input streams
     this.agents = new Map();        // backgrounded agent id → its description
+    this.tasks = new Map();         // tool_use id → live task state (agents, background shells)
+    this.todos = null;              // the session's normalized todo list (ccbb-todos)
+    this.showTodos = true;          // ctrl+t, as in the CLI
     // The user's own status line, if they configured one. Repainting on its callback
     // rather than polling it: the script is a subprocess and its latency is theirs.
     this.statusLine = new StatusLine(() => this.paint());
@@ -781,7 +784,10 @@ class TuiClient {
     this.cursorRow = null;
 
     if (this.open) { out.push(...this.cardLines()); out.push(''); }
-    else if (this.state.status === 'busy') out.push(this.spinnerLine());
+    else {
+      if (this.state.status === 'busy') out.push(this.spinnerLine());
+      out.push(...this.dockLines(W));
+    }
 
     out.push(rule);
     // The input line, with the cursor tracked so paint() can place it. Long
@@ -832,8 +838,50 @@ class TuiClient {
   // Agents that were launched and have not reported back, the way the CLI
   // keeps a count in its footer.
   agentTally() {
-    const n = this.agents.size;
-    return n ? A.gray(` · ← ${n} agent${n === 1 ? '' : 's'}`) : '';
+    const running = [...this.tasks.values()].filter(t => t.status === 'running').length;
+    const n = Math.max(running, this.agents.size);
+    const items = this.todos && this.todos.items || [];
+    const done = items.filter(t => t.status === 'completed').length;
+    return (n ? A.gray(` · ← ${n} agent${n === 1 ? '' : 's'}`) : '') +
+      (items.length ? A.gray(` · todos ${done}/${items.length}` + (this.showTodos ? '' : ' (ctrl+t)')) : '');
+  }
+
+  // Running agents with their current activity, then the todo list: live state shown
+  // above the prompt, redrawn each frame, never committed to the transcript.
+  // A third of the screen at most, so a long plan or many agents never push the input
+  // off a short terminal: agents first (they are live), todos in what is left.
+  dockLines(W) {
+    const out = [];
+    const budget = Math.max(3, Math.floor(this.height() / 3));
+    const agents = [...this.tasks.values()].filter(t => t.status === 'running' && t.label);
+    const shown = agents.length > budget ? agents.slice(0, budget - 1) : agents;
+    for (const t of shown) {
+      if (t.status !== 'running' || !t.label) continue;
+      const secs = t.startedAt ? Math.round((Date.now() - t.startedAt) / 1000) + 's' : '';
+      const stats = [t.tokens ? Math.round(t.tokens / 1000) + 'k tok' : '', t.toolUses ? t.toolUses + ' tools' : '', secs].filter(Boolean).join(' · ');
+      const tail = stats ? '  ' + stats : '';
+      const head = trunc(t.label + (t.activity ? ' — ' + t.activity : ''), Math.max(10, W - 5 - tail.length));
+      out.push(`  ${t.taskType === 'local_agent' ? A.cyan('◆') : A.gray('○')} ${head}${A.gray(tail)}`);
+    }
+    if (shown.length < agents.length) out.push(A.gray(`    … ${agents.length - shown.length} more running`));
+    const items = this.todos && this.todos.items || [];
+    if (this.showTodos && items.length && items.some(t => t.status !== 'completed' && t.status !== 'cancelled')) {
+      const room = Math.min(10, budget - out.length);
+      // The window around the work in hand: from the first unfinished item, clamped by
+      // what is actually drawn so a last unfinished item is never pushed off the end.
+      // When it does not all fit, one of the rows is the '… more' line.
+      const cap = items.length > room ? Math.max(0, room - 1) : room;
+      const first = Math.max(0, Math.min(items.findIndex(t => t.status !== 'completed' && t.status !== 'cancelled'), items.length - cap));
+      const win = cap > 0 ? items.slice(first, first + cap) : [];
+      for (const t of win) {
+        const mark = TODO_MARK[t.status] || TODO_MARK.pending;
+        const plain = trunc(t.status === 'in_progress' ? (t.activeForm || t.text) : t.text, Math.max(10, W - 6));
+        const text = t.status === 'in_progress' ? A.bold(plain) : t.status === 'completed' || t.status === 'cancelled' ? A.gray(plain) : plain;
+        out.push(`  ${mark} ${text}`);
+      }
+      if (win.length < items.length && room > 0) out.push(A.gray(win.length ? `    … ${items.length - win.length} more` : `    … ${items.length} todos`));
+    }
+    return out;
   }
 
   spinnerLine() {
@@ -904,7 +952,17 @@ class TuiClient {
     } finally { this.painting = false; }
   }
   // Subagent output hangs off a gutter, the way the CLI nests a Task's work.
-  gut(parentToolUseId) { return parentToolUseId ? A.gray('│ ') : ''; }
+  // One rule per level of agent nesting: an agent's agent sits under two.
+  gut(parentToolUseId) {
+    let depth = 0, id = parentToolUseId;
+    const seen = new Set();
+    while (id && !seen.has(id) && depth < 8) {
+      seen.add(id); depth++;
+      const te = this.toolEntries.get(id);
+      id = te && te.block && te.block.parentToolUseId;
+    }
+    return depth ? A.gray('│ '.repeat(depth)) : '';
+  }
 
   onOpen() { this.out(A.gray('— attaching —')); }
 
@@ -924,6 +982,7 @@ class TuiClient {
     if (key.ctrl && name === 'c') return this.onSigint();
     if (key.ctrl && name === 'd' && !this.line) { this.quit('detached'); return; }
     if (key.ctrl && name === 'o') { this.collapsed = !this.collapsed; return this.paint(); }
+    if (key.ctrl && name === 't') { this.showTodos = !this.showTodos; return this.paint(); }
     if (key.ctrl && name === 'g') return this.editLine();
     if (name === 'pageup')   { this.scroll += Math.max(1, this.height() - 8); return this.paint(); }
     if (name === 'pagedown') { this.scroll = Math.max(0, this.scroll - Math.max(1, this.height() - 8)); return this.paint(); }
@@ -1218,6 +1277,17 @@ class TuiClient {
     this.syncBusy();
     this.statusLine.update(this.state, this.lastUsage);
     this.peers = m.clients || [];
+    this.todos = m.todos || null;
+    // Agents already running when we attach: their cards carry the task state, and no
+    // task_update may come for a while (or at all, for one that is just waiting).
+    this.tasks.clear();
+    for (const msg of (m.messages || [])) for (const b of msg.blocks || []) {
+      const t = b.type === 'tool_use' && b.task;
+      if (!t || t.status !== 'running' || !(t.taskType === 'local_agent' || t.background)) continue;
+      const task = Object.assign({}, t, { label: prettyToolName(b.name, b.input) + ': ' + toolSummary(b.name, b.input) });
+      if (b.input && task.activity === b.input.description) task.activity = null;
+      this.tasks.set(b.id, task);
+    }
     this.out(A.gray(`— ${this.state.title || this.state.label || this.state.id} · ${this.state.cwd} · ${this.state.messages || (m.messages || []).length} messages —`));
     for (const msg of (m.messages || [])) this.renderMessage(msg);
     for (const p of (m.pending || [])) this.renderRequest(p);
@@ -1278,6 +1348,9 @@ class TuiClient {
         // is remembered so the final copy of the same message — which the child
         // sends in full right after — isn't printed a second time.
         if (e.deltaKind === 'input') return this.pendingInput(e);
+        // A subagent's tokens would run into the main reply's live line, without its
+        // gutter. Left unstreamed, its message prints whole, nested, when it lands.
+        if (e.parentToolUseId) return;
         if (e.messageId) this.streamed.add(e.messageId);
         // A block boundary inside one message: thinking must not run straight
         // into the prose that follows it on the same line.
@@ -1302,6 +1375,23 @@ class TuiClient {
       // same thing, and not pretending to be — but the gap between the tool_use block
       // and the first byte of result was three seconds in the probe, and that gap used
       // to look identical to a hung session.
+      case 'task_update': {
+        const te = e.toolUseId && this.toolEntries.get(e.toolUseId);
+        const b = te && te.block;
+        if (!(e.task.taskType === 'local_agent' || e.task.background)) { if (b) { b.task = e.task; te.cacheKey = null; te.cached = null; } return; }
+        const t = Object.assign({}, e.task, { label: b ? prettyToolName(b.name, b.input) + ': ' + toolSummary(b.name, b.input) : '' });
+        if (b && b.input && t.activity === b.input.description) t.activity = null;
+        this.tasks.set(e.toolUseId, t);
+        if (t.status && t.status !== 'running') {
+          this.tasks.delete(e.toolUseId);
+          if (t.taskId) this.agents.delete(t.taskId);
+        }
+        if (b) { b.task = e.task; te.cacheKey = null; te.cached = null; }
+        return this.paint();
+      }
+      case 'todos':
+        this.todos = e.todos || null;
+        return this.paint();
       case 'tool_run': {
         const te = e.toolUseId && this.toolEntries.get(e.toolUseId);
         if (!te) return;
@@ -1504,7 +1594,17 @@ class TuiClient {
     // characters of recap nobody typed.
     if (msg.compact) return;
     if (msg.role === 'user') {
+      // A subagent's report: one line in the transcript, full text with ctrl+o.
+      if (msg.handback) {
+        const h = msg.handback, w = this.width();
+        const lines = String(h.text || '').split('\n');
+        const head = `${A.gray('↩')} Report from ${h.name || h.from || 'agent'}${lines[0] ? A.gray(': ' + trunc(lines[0], Math.max(10, w - 30))) : ''}`;
+        this.out(this.collapsed || lines.length < 2 ? head : head + '\n' + lines.slice(1).map(l => '    ' + l).join('\n'));
+        return;
+      }
       if (msg.isMeta || msg.isSynthetic) return;
+      // A subagent's prompt: the Agent card above already shows its description.
+      if (msg.parentToolUseId) return;
       const text = msg.blocks.filter(b => b.type === 'text').map(b => b.text).join('\n');
       if (!text.trim()) return;
       // A backgrounded agent reports back as a user message carrying the whole
@@ -1534,6 +1634,8 @@ class TuiClient {
       // when the result lands, and it has to re-render when ctrl+o flips the
       // view. The block is copied because tool_end mutates it in place.
       else if (b.type === 'tool_use') {
+        // The report already shows on the Agent card and as "Report from".
+        if (b.name === 'SubagentHandback') continue;
         if (!this.tty || this.sink) { this.renderToolCall(b, sub, w, gap); continue; }
         // Already on screen from the stream (pendingTool): this is the authoritative
         // copy of the same call, so it fills that entry in rather than adding a second.
@@ -1542,13 +1644,13 @@ class TuiClient {
         if (have) {
           const keep = !msg.codexType && this.settled(have) ? { status: have.block.status, result: have.block.result, resultMeta: have.block.resultMeta } : {};
           const { runAt, runDesc } = have.block;
-          have.block = { ...b, ...keep, runAt, runDesc };
+          have.block = { ...b, ...keep, runAt, runDesc, parentToolUseId: b.parentToolUseId || msg.parentToolUseId || have.block.parentToolUseId || null };
           have.sub = sub; have.w = w; have.gap = gap;
           have.cacheKey = null; have.cached = null;
           this.paint();
           continue;
         }
-        const entry = { t: 'tool', block: { ...b }, sub, w, gap };
+        const entry = { t: 'tool', block: { ...b, parentToolUseId: b.parentToolUseId || msg.parentToolUseId || null }, sub, w, gap };
         this.entries.push(entry);
         if (b.id) this.toolEntries.set(b.id, entry);
         this.paint();
@@ -1603,7 +1705,7 @@ class TuiClient {
   // fragments; each is tried as a whole, then as a string cut off mid-value, so the
   // command being typed shows as far as it has got.
   pendingTool(e) {
-    if (!this.tty || !e.id || this.toolEntries.has(e.id)) return;
+    if (!this.tty || !e.id || this.toolEntries.has(e.id) || e.name === 'SubagentHandback') return;
     this.endStream();
     const sub = this.gut(e.parentToolUseId);
     const entry = { t: 'tool', sub, w: this.width() - 2, gap: sub ? '' : '\n',
@@ -1665,7 +1767,8 @@ class TuiClient {
     // rather than an answer, so it is tracked for the footer until it reports.
     const meta = b.resultMeta || {};
     if ((b.name === 'Task' || b.name === 'Agent') && b.result != null && b.status !== 'error' && meta.isAsync) {
-      if (meta.agentId) this.agents.set(meta.agentId, meta.description || toolSummary(b.name, b.input));
+      const over = b.bg || (b.task && b.task.status && b.task.status !== 'running');
+      if (meta.agentId && !over) this.agents.set(meta.agentId, meta.description || toolSummary(b.name, b.input));
       this.out(elbowBlock([A.gray('Backgrounded agent' +
         (this.collapsed ? ' (↓ to manage · ctrl+o to expand)' : ''))], sub));
       if (!this.collapsed && meta.prompt)

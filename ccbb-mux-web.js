@@ -169,6 +169,40 @@ const APP_CSS = `
    about the 26px of margin and padding this rule adds — on a phone that was four pixels
    of horizontal scroll on the whole transcript. */
 .muxv .nested { margin-left: 14px; padding-left: 12px; border-left: 2px solid var(--vscode-panel-border); width: auto; }
+/* An agent's lane: its own turns, inside its card, under the card's IN/OUT. */
+.muxv .lane { margin: 6px 0 2px; padding-left: 10px; border-left: 2px solid var(--vscode-panel-border); font-family: var(--vscode-font-family); font-size: 13px; }
+.muxv .lane:empty { display: none; }
+.muxv .tool-hdr .tool-name { white-space: nowrap; flex-shrink: 0; }
+.muxv .lane .nested { margin-left: 0; padding-left: 0; border-left: none; }
+.muxv .lane .lane-more { background: none; border: none; color: var(--vscode-textLink-foreground); cursor: pointer; padding: 2px 0; font-size: 12px; }
+.muxv .mx-dock { border-top: 1px solid var(--vscode-panel-border); padding: 4px 12px; font-size: 12px;
+  max-height: 34vh; overflow-y: auto; flex: 0 0 auto; }
+.muxv .mx-dock .dk-h { cursor: pointer; color: var(--vscode-descriptionForeground); user-select: none; padding: 2px 0; }
+.muxv .mx-dock .dk-h b { color: var(--vscode-foreground); font-weight: 600; }
+.muxv .mx-dock .dk-row { display: flex; gap: 6px; padding: 1px 0 1px 12px; min-width: 0; }
+.muxv .mx-dock .dk-row .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.muxv .mx-dock .dk-row .s { color: var(--vscode-descriptionForeground); flex: 0 0 auto; margin-left: auto; }
+.muxv .mx-dock .dk-row.agent { cursor: pointer; }
+.muxv .mx-dock .dk-row.done .t { text-decoration: line-through; color: var(--vscode-descriptionForeground); }
+.muxv .mx-dock .dk-row.cancelled .t { text-decoration: line-through; opacity: .6; }
+.muxv .mx-dock .dk-row.active .t { font-weight: 600; }
+.muxv .mx-dock .dk-row .g { flex: 0 0 auto; width: 1.2em; }
+.muxv .mx-dock.ed .dk-row.todo .g { cursor: pointer; }
+.muxv .mx-dock.ed .dk-row.todo .t { cursor: text; }
+.muxv .mx-dock .dk-row .x { flex: 0 0 auto; border: none; background: none; color: var(--vscode-descriptionForeground); cursor: pointer; padding: 0 4px; font: inherit; visibility: hidden; }
+.muxv .mx-dock .dk-row:hover .x, .muxv .mx-dock .dk-row:focus-within .x { visibility: visible; }
+.muxv .mx-dock .dk-row input { flex: 1 1 auto; min-width: 0; font: inherit; color: inherit; background: var(--vscode-input-background, transparent);
+  border: 1px solid var(--vscode-focusBorder, var(--ccbb-accent)); border-radius: 3px; padding: 0 4px; }
+/* After the input rule: its font shorthand would reset the 16px that keeps iOS from zooming. */
+@media (hover: none) { .muxv .mx-dock .dk-row input { font-size: 16px; } .muxv .mx-dock .dk-row .x { visibility: visible; padding: 0 12px; } .muxv .mx-dock.ed .dk-row.todo, .muxv .mx-dock .dk-add { padding-top: 4px; padding-bottom: 4px; } }
+.muxv .mx-dock .dk-add { color: var(--vscode-descriptionForeground); cursor: pointer; }
+.muxv .mx-dock .dk-h .dk-plus { float: right; border: none; background: none; color: var(--vscode-descriptionForeground); cursor: pointer; padding: 0 4px; font: inherit; font-weight: 600; }
+.muxv .mx-dock .dk-h .dk-plus:hover { color: var(--vscode-foreground); }
+@media (hover: none) { .muxv .mx-dock .dk-h .dk-plus { padding: 0 12px; } }
+.muxv .mx-dock .dk-h .unsent { color: var(--vscode-descriptionForeground); font-weight: normal; }
+.muxv .handback { cursor: pointer; }
+.muxv .handback .hb-body { display: none; white-space: normal; margin: 4px 0 0 18px; }
+.muxv .handback.open .hb-body { display: block; }
 .muxv .tool-hdr .secondary { color: var(--vscode-descriptionForeground); font-family: var(--vscode-editor-font-family);
   font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .muxv .tool-hdr .who { color: var(--vscode-descriptionForeground); font-size: 11px; }
@@ -177,6 +211,11 @@ const APP_CSS = `
    that has ellipsized its own name says nothing at all. */
 .muxv .tool-hdr .secondary { flex: 0 1 auto; min-width: 0; }
 .muxv .tool-hdr .tool-meta { min-width: 0; }
+/* On a phone an agent card's stats ("25k tok · 3 tools · 10s") would wrap into a
+   column; they stay one line and give way to the outcome summary first. */
+.muxv .tool-hdr .tool-time { white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.muxv .tool-hdr .tool-sum { flex-shrink: 8; }
+.muxv .tool-hdr .tool-status { flex-shrink: 0; }
 .muxv .tool-sum { flex: 0 1 auto; min-width: 0; font-size: 11.5px;
   font-family: var(--vscode-editor-font-family); color: var(--vscode-descriptionForeground);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -354,6 +393,9 @@ function shell(bar, base) {
     // The CLI's spinner, in its own row under the log rather than as the log's last
     // child: it must not scroll away while a turn is in flight, which is the one
     // moment it is worth having.
+    // Running agents and the session's todo list, pinned under the log: both are state
+    // the reader wants while scrolled anywhere, not events that scroll away.
+    '<div class="mx-dock" hidden></div>' +
     '<div class="mx-busy" hidden><span class="mx-spin"></span><span class="mx-verb"></span></div>' +
 
     // ccbb-web.js's composer, class for class, so its stylesheet dresses this one
@@ -594,21 +636,44 @@ var REG = {
     },
   },
   PowerShell: { header: function (i) { return ['PowerShell', i.description || firstLine(i.command)]; } },
+  // The subagent's report, sent back as a tool call: the Agent card's OUT and the
+  // "Report from" line already carry it.
+  SubagentHandback: { hidden: true },
   TaskOutput: { header: function (i) { return ['TaskOutput', i.task_id ? 'task: "' + i.task_id + '"' : '']; } },
   Agent: {
     // Task is aliased to Agent by the registry lookup, exactly as the plugin does.
     header: function (i) { return ['Agent:', i.description || i.subagent_type || firstLine(i.prompt)]; },
-    body: function (i, result, meta, isError) {
+    body: function (i, result, meta, isError, blk) {
       var f = document.createDocumentFragment();
       if (i.prompt) f.appendChild(row('IN', pre(i.prompt)));
       // A backgrounded agent has no result yet — it reports back later as its own
       // user message. Say so rather than showing an empty card.
-      if (meta && meta.isAsync) f.appendChild(row('', el('div', 'meta', 'Backgrounded agent' + (meta.agentId ? ' · ' + meta.agentId : ''))));
+      var tk = blk && blk.task;
+      if (meta && meta.isAsync) f.appendChild(row('', el('div', 'meta', 'Backgrounded agent' + (meta.agentId ? ' · ' + meta.agentId : '') +
+        (tk && tk.status ? ' · ' + tk.status : '') + (tk && taskStats(tk) ? ' · ' + taskStats(tk) : ''))));
+      if (tk && tk.status === 'running' && tk.activity) f.appendChild(row('NOW', el('div', 'meta', tk.activity + (tk.lastTool ? ' (' + tk.lastTool + ')' : ''))));
+      if (tk && tk.result) { var rd = el('div', 'msg-body'); rd.innerHTML = md(tk.result); f.appendChild(row('OUT', rd)); return f; }
       var o = outBlock(result, isError);
       if (o) f.appendChild(row('OUT', o));
       return f;
     },
   },
+  TaskCreate: { header: function (i) { return ['Task +', i.subject || '']; },
+    body: function (i, result, meta) { return row('', el('div', 'meta', (meta && meta.task ? '#' + meta.task.id + ' ' : '') + (i.description || ''))); } },
+  TaskUpdate: { header: function (i) { return ['Task #' + (i.taskId || '?'), taskUpdateText(i)]; },
+    body: function (i) { return row('', pre(JSON.stringify(i, null, 2))); } },
+  TaskGet: { header: function (i) { return ['Task #' + (i.taskId || '?'), 'get']; } },
+  TaskList: { header: function () { return ['Tasks', 'list']; },
+    body: function (i, result, meta) {
+      if (!meta || !Array.isArray(meta.tasks)) return null;
+      var ul = el('ul', 'todos');
+      meta.tasks.forEach(function (t) {
+        var li = el('li', t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'active' : null);
+        li.textContent = todoGlyph(t.status) + ' #' + t.id + ' ' + (t.subject || '') + (t.blockedBy && t.blockedBy.length ? '  (blocked by ' + t.blockedBy.join(', ') + ')' : '');
+        ul.appendChild(li);
+      });
+      return ul;
+    } },
   TodoWrite: {
     header: function () { return ['Update Todos', '']; },
     body: function (i) {
@@ -750,6 +815,9 @@ var S = {
   touched: {},
 };
 var nodes = {}, REV = 0;
+// Agent lanes: per Agent tool id, the persistent element its card shows the agent's own
+// messages in, the nodes painted into it, and whether the reader asked for all of them.
+var lanes = {}, LANE_CAP = 30;
 var historyStart = null, historyExpanded = false, historyFetching = false;
 var following = true, scrollFrame = null, logObserver = null, gapObserver = null;
 var historyHead = 5, historyTail = opts.historyTail || 25;
@@ -901,17 +969,19 @@ function reset(snap) {
     var ended = ON_ENDED; ON_ENDED = null; setTimeout(ended, 0);
   }
   S.msgs = []; S.byId = {}; S.tools = {}; S.stream = {}; S.final = {};
+  S.todos = snap.todos || null;
   (snap.messages || []).forEach(function (m) { upsert(m); });
   S.omitted = snap.omitted || 0; S.omittedAfter = S.omitted ? snap.omittedAfter : null; S.gapBefore = null;
   if (S.omitted) {
     var ga = S.msgs.indexOf(S.byId[S.omittedAfter]);
-    if (ga >= 0 && S.msgs[ga + 1]) S.gapBefore = S.msgs[ga + 1].id; else S.omitted = 0;
+    if (snap.gapBefore && S.byId[snap.gapBefore]) S.gapBefore = snap.gapBefore;
+    else if (ga >= 0 && S.msgs[ga + 1]) S.gapBefore = S.msgs[ga + 1].id; else S.omitted = 0;
   }
   historyFetching = false;
   S.pending = {};
   (snap.pending || []).forEach(function (p) { S.pending[p.requestId] = p; });
   S.clients = snap.clients || [];
-  nodes = {};
+  nodes = {}; lanes = {};
   if (gapObserver) gapObserver.disconnect();
   Q('.mx-log').firstChild.innerHTML = '';
   // The transcript IS the prompt history, so ↑ reaches past this page's own turns to
@@ -972,6 +1042,19 @@ function apply(ev) {
 
     case 'tool_start':
       return;                                     // the message event already carried the block
+
+    // An agent's (or background task's) live state: activity line, counters, status,
+    // and finally its report. Lives on the block like everything else a card shows.
+    case 'task_update': {
+      var tk = S.tools[ev.toolUseId];
+      if (!tk) return;
+      tk.block.task = ev.task;
+      bump(tk.msg);
+      return paintAll();
+    }
+    case 'todos':
+      S.todos = ev.todos || null;
+      return paintDock();
 
     // The only word the child gives while a tool is actually RUNNING — there is no
     // stdout on the wire until the result lands. What it buys is the difference
@@ -1177,6 +1260,7 @@ function toolNode(b) {
   // the argument stands down. It used to sit in a RUN row inside the body, where a
   // collapsed card hid it exactly while it mattered.
   var sec = (b.status === 'running' && b.runDesc) ? b.runDesc : head[1];
+  if (b.task && b.task.type && /^(Agent|Task)$/.test(b.name)) hdr.querySelector('.tool-name').textContent = b.task.type;
   if (sec) hdr.appendChild(el('span', 'secondary', sec));
   var meta = el('div', 'tool-meta');
   // What the call actually did, on the header, the way the CLI writes it under a
@@ -1184,7 +1268,7 @@ function toolNode(b) {
   // that something had finished; the outcome was a click away for every one of them.
   var sum = toolSummary(b, input, isError);
   if (sum) meta.appendChild(el('span', 'tool-sum' + (isError ? ' err' : ''), sum));
-  var ela = elapsed(b);
+  var ela = (b.task && taskStats(b.task)) || elapsed(b);
   if (ela) meta.appendChild(el('span', 'tool-time', ela));
   // The word, not just the pill's tint: a colour alone is invisible to a reader who
   // cannot separate the hues, and "running" is the state somebody is waiting on.
@@ -1196,6 +1280,7 @@ function toolNode(b) {
     st = !b.bg ? 'background'
       : (b.bg.status === 'failed' || b.bg.status === 'error') ? 'error' : 'done';
   }
+  if (isAgentTask(b)) st = taskState(b.task) || st;
   meta.appendChild(el('span', 'tool-status ' + st, st));
   hdr.appendChild(meta);
   hdr.addEventListener('click', function () {
@@ -1209,7 +1294,7 @@ function toolNode(b) {
   var body = el('div', 'tool-body');
   // A windowed snapshot leaves big results behind; the card fetches its own on opening.
   var made = b.elided ? el('div', 'meta', b.elided.missing ? '(output no longer held)' : 'loading…')
-    : r.body ? r.body(input, b.result, b.resultMeta, isError) : null;
+    : r.body ? r.body(input, b.result, b.resultMeta, isError, b) : null;
   if (made) body.appendChild(made);
   else {
     // The plugin's base renderer: the input as pretty JSON, then the output.
@@ -1220,9 +1305,11 @@ function toolNode(b) {
   // Always appended, even empty: toggleTool() reaches the body through the header's
   // nextElementSibling, and a card without one is a header that cannot open.
   if (!body.firstChild) body.appendChild(el('div', 'meta', b.status === 'running' ? 'running\u2026' : '(no output)'));
+  if (isAgentCall(b)) body.appendChild(laneEl(b.id));
   d.appendChild(body);
   // Open while it runs, shut when it lands — unless the reader has taken the card over.
-  var open = S.touched[b.id] ? !!S.open[b.id] : b.status === 'running';
+  // A backgrounded agent's call lands at once; its card stays open while the agent works.
+  var open = S.touched[b.id] ? !!S.open[b.id] : b.status === 'running' || (isAgentTask(b) && b.task.status === 'running');
   if (open) { body.classList.add('open'); tw.innerHTML = '&#9660;'; fetchResult(b); }
   return d;
 }
@@ -1271,6 +1358,8 @@ function toolSummary(b, input, isError) {
   if (b.status === 'running') return '';
   // A backgrounded call's summary is the news it eventually sent back, not the
   // "Command running in background with ID: bzxsnq2zc" it answered with at launch.
+  if (isAgentTask(b) && b.task.status === 'running') return clip(taskActivity(b) || 'running\u2026');
+  if (b.task && b.task.result) return clip(firstLine(b.task.result));
   if (isBackgrounded(b)) return b.bg ? clip(b.bg.description) : 'running in background\u2026';
   if (b.elided) return elidedSummary(b, input, isError);
   if (isError) return firstLine(b.result) || 'failed';
@@ -1319,7 +1408,9 @@ function toolSummary(b, input, isError) {
     }
     // These render their whole point in the body; a one-line echo of it on the header
     // would be the same words twice.
-    case 'ExitPlanMode': case 'AskUserQuestion': case 'Skill': return '';
+    case 'TaskCreate': return meta.task ? '#' + meta.task.id : '';
+    case 'SubagentHandback': return meta.success === false ? firstLine(b.result) : 'delivered';
+    case 'ExitPlanMode': case 'AskUserQuestion': case 'Skill': case 'TaskUpdate': case 'TaskGet': return '';
     default: return firstLine(b.result);
   }
 }
@@ -1340,7 +1431,7 @@ function elidedSummary(b, input, isError) {
     case 'Grep': case 'Search': return e.lines + ' match' + (e.lines === 1 ? '' : 'es');
     case 'Glob': return e.lines + ' path' + (e.lines === 1 ? '' : 's');
     case 'Bash': case 'PowerShell': return e.lines <= 1 ? clip(e.first) : e.lines + ' lines';
-    case 'ExitPlanMode': case 'AskUserQuestion': case 'Skill': return '';
+    case 'ExitPlanMode': case 'AskUserQuestion': case 'Skill': case 'TaskUpdate': case 'TaskGet': return '';
     default: return clip(e.first);
   }
 }
@@ -1380,6 +1471,217 @@ function taskNotice(text) {
   d.appendChild(body);
   return d;
 }
+// An agent, or anything that runs on in the background: the tasks worth a live line.
+function isAgentTask(b) {
+  return !!(b.task && b.task.status && (b.task.taskType === 'local_agent' || b.task.background || isBackgrounded(b)));
+}
+// The live activity line, unless it only repeats the call's own description (a
+// background shell's progress events carry nothing else).
+function taskActivity(b) {
+  var a = b.task && b.task.activity, d = b.input && b.input.description;
+  return a && a !== d ? a : '';
+}
+function taskState(t) {
+  return t.status === 'running' ? 'running' : t.status === 'completed' ? 'done'
+    : /^(failed|error|killed|stopped|interrupted)$/.test(t.status) ? 'error' : null;
+}
+function fmtDur(ms) {
+  var s = Math.round((ms || 0) / 1000);
+  return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' + (s % 60 ? ' ' + (s % 60) + 's' : '') : Math.floor(s / 3600) + 'h ' + Math.floor(s % 3600 / 60) + 'm';
+}
+function taskStats(t) {
+  var bits = [];
+  if (t.tokens) bits.push(fmtTokShort(t.tokens) + ' tok');
+  if (t.toolUses) bits.push(t.toolUses + ' tool' + (t.toolUses === 1 ? '' : 's'));
+  var ms = t.status === 'running' && t.startedAt ? Date.now() - t.startedAt : t.durationMs;
+  if (ms) bits.push(fmtDur(ms));
+  return bits.join(' \u00b7 ');
+}
+function todoGlyph(st) {
+  return st === 'completed' ? '\u2612' : st === 'in_progress' ? '\u2192' : st === 'cancelled' ? '\u2715' : '\u2610';
+}
+function taskUpdateText(i) {
+  var b = [];
+  if (i.status) b.push(i.status);
+  if (i.subject) b.push('"' + i.subject + '"');
+  if (i.owner) b.push('owner ' + i.owner);
+  if (i.addBlockedBy) b.push('blocked by ' + i.addBlockedBy.join(', '));
+  if (i.addBlocks) b.push('blocks ' + i.addBlocks.join(', '));
+  return b.join(' \u00b7 ');
+}
+// A subagent's report, delivered as a synthetic user turn: one line naming the agent,
+// the report folded behind a click (it is also on the agent's own card).
+function handbackNode(h) {
+  var blk = h.toolUseId && S.tools[h.toolUseId] ? S.tools[h.toolUseId].block : null;
+  var who = (blk && blk.input && (blk.input.description || blk.input.subagent_type)) || h.name || h.from || 'agent';
+  var d = el('div', 'task-note handback');
+  d.appendChild(el('span', 'bul', '\u21a9'));
+  var t = el('span', 'note-text', 'Report from ' + who + (h.text ? ': ' + clip(firstLine(h.text)) : ''));
+  d.appendChild(t);
+  var body = el('div', 'hb-body msg-body');
+  body.innerHTML = md(h.text || '');
+  d.appendChild(body);
+  d.addEventListener('click', function (e) { if (!body.contains(e.target)) d.classList.toggle('open'); });
+  return d;
+}
+
+// The dock: running agents and the todo list. Rebuilt only when what it shows changes.
+var dockKey = '', dockTimer = null, dockFold = {};
+try { dockFold = JSON.parse(localStorage.getItem('ccbb.dockFold') || '{}') || {}; } catch (e) {}
+function runningAgents() {
+  var out = [];
+  Object.keys(S.tools).forEach(function (id) {
+    var b = S.tools[id].block;
+    if (isAgentTask(b) && b.task.status === 'running') out.push(b);
+  });
+  return out.sort(function (a, b) { return (a.task.startedAt || 0) - (b.task.startedAt || 0); });
+}
+function paintDock() {
+  var dock = Q('.mx-dock');
+  if (!dock) return;
+  var agents = runningAgents();
+  var todos = S.todos && S.todos.items ? S.todos.items : [];
+  // The agents' running stats tick every second: patched in place below, not a rebuild.
+  var key = JSON.stringify([dockFold, agents.map(function (b) { return [b.id, b.task.activity]; }),
+    todos.map(function (t) { return [t.id, t.text, t.status, t.activeForm, t.owner, t.blockedBy, t.description]; }),
+    S.todos && [S.todos.editable, S.todos.pending, S.todos.explanation], !!WS]);
+  if (agents.length && !dockTimer) dockTimer = setInterval(function () { if (!document.hidden) paintDock(); }, 1000);
+  if (!agents.length && dockTimer) { clearInterval(dockTimer); dockTimer = null; }
+  // An item being renamed holds the dock still; the add box rides along (below).
+  if (key === dockKey || (dockEditing && !dockEditing.add)) {
+    // The card's current block, not the one the row was built from: a replaced message
+    // brings new block objects.
+    Array.prototype.forEach.call(dock.querySelectorAll('.dk-row.agent'), function (r) {
+      var cur = S.tools[r._id] && S.tools[r._id].block;
+      if (cur && cur.task) r.querySelector('.s').textContent = taskStats(cur.task);
+    });
+    return;
+  }
+  var carry = dockEditing && dockEditing.add ? dockEditing : null;
+  var hadFocus = !!carry && document.activeElement === carry.inp;
+  if (carry) carry.moving = true;
+  dockKey = key;
+  dock.hidden = !agents.length && !todos.length && !(WS && S.todos && S.todos.editable);
+  dock.innerHTML = '';
+  function section(name, label, rows, tail, btn) {
+    var h = el('div', 'dk-h');
+    h.innerHTML = (dockFold[name] ? '&#9656; ' : '&#9662; ') + label;
+    if (tail) h.appendChild(document.createTextNode(tail));
+    if (btn) h.insertBefore(btn, h.firstChild);
+    h.onclick = function () {
+      dockFold[name] = !dockFold[name];
+      try { localStorage.setItem('ccbb.dockFold', JSON.stringify(dockFold)); } catch (e) {}
+      paintDock();
+    };
+    dock.appendChild(h);
+    if (!dockFold[name]) rows.forEach(function (r) { dock.appendChild(r); });
+  }
+  var nAgents = agents.filter(function (b) { return b.task.taskType === 'local_agent'; }).length;
+  var nOther = agents.length - nAgents;
+  if (agents.length) section('agents', [nAgents && '<b>' + nAgents + '</b> agent' + (nAgents === 1 ? '' : 's'),
+    nOther && '<b>' + nOther + '</b> background task' + (nOther === 1 ? '' : 's')].filter(Boolean).join(', ') + ' running',
+    agents.map(function (b) {
+      var r = el('div', 'dk-row agent');
+      r._id = b.id;
+      r.appendChild(el('span', 'g', b.task.taskType === 'local_agent' ? '\u25c6' : '\u25cb'));
+      var who = (b.task.type || b.name) + ': ' + ((b.input && b.input.description) || '');
+      var act = taskActivity(b);
+      r.appendChild(el('span', 't', who + (act ? ' \u2014 ' + act : '')));
+      r.appendChild(el('span', 's', taskStats(b.task)));
+      r.onclick = function () {
+        var card = Q('.mx-log').querySelector('.tool-card[data-tid="' + b.id + '"]');
+        if (card) card.scrollIntoView({ block: 'center' });
+      };
+      return r;
+    }));
+  var editable = !!(WS && S.todos && S.todos.editable);
+  dock.classList.toggle('ed', editable);
+  if (todos.length || editable) {
+    var done = todos.filter(function (t) { return t.status === 'completed'; }).length;
+    var live = todos.filter(function (t) { return t.status !== 'cancelled'; }).length;
+    var unsent = S.todos && S.todos.pending ? ' <span class="unsent" title="Sent with your next message">\u00b7 ' + S.todos.pending + ' unsent</span>' : '';
+    var rows = todos.map(function (t) {
+      var cls = t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'active' : t.status === 'cancelled' ? 'cancelled' : '';
+      var r = el('div', 'dk-row todo ' + cls);
+      var g = el('span', 'g', todoGlyph(t.status));
+      r.appendChild(g);
+      var tx = el('span', 't', (t.status === 'in_progress' && t.activeForm ? t.activeForm : t.text) +
+        (t.blockedBy ? '  (blocked by ' + t.blockedBy.join(', ') + ')' : ''));
+      r.appendChild(tx);
+      if (t.owner) r.appendChild(el('span', 's', t.owner));
+      if (t.description && t.description !== t.text) r.title = t.description;
+      if (editable) {
+        g.title = 'Change status';
+        g.onclick = function () {
+          var nx = { pending: 'in_progress', in_progress: 'completed', completed: 'pending', cancelled: 'pending' }[t.status] || 'pending';
+          todoOp({ op: 'update', id: t.id, status: nx });
+        };
+        tx.onclick = function () { todoInput(r, tx, t.text, function (v) { if (v && v !== t.text) todoOp({ op: 'update', id: t.id, text: v }); }); };
+        var x = el('button', 'x', '\u00d7');
+        x.title = 'Remove'; x.setAttribute('aria-label', 'Remove todo');
+        x.onclick = function () { todoOp({ op: 'remove', id: t.id }); };
+        r.appendChild(x);
+      }
+      return r;
+    });
+    // The add row exists only while adding: opened by the header's +, kept across repaints
+    // as the carried input, gone once that input closes.
+    var plus = null, add = null, opening = editable && dockAddReq && !carry;
+    dockAddReq = false;
+    if (editable) {
+      plus = el('button', 'dk-plus', '+');
+      plus.title = 'Add a todo'; plus.setAttribute('aria-label', 'Add a todo');
+      plus.onclick = function (e) {
+        e.stopPropagation();
+        if (dockEditing && dockEditing.add) { dockEditing.inp.focus(); return; }
+        if (dockFold.todos) { dockFold.todos = false; try { localStorage.setItem('ccbb.dockFold', JSON.stringify(dockFold)); } catch (er) {} }
+        dockAddReq = true; dockKey = null; paintDock();
+      };
+      if (carry || opening) {
+        add = el('div', 'dk-row dk-add');
+        add.appendChild(el('span', 'g', '+'));
+        add.appendChild(carry ? carry.inp : el('span', 't', ''));
+        rows.push(add);
+      }
+    }
+    section('todos', (todos.length ? 'Todos <b>' + done + '/' + live + '</b>' : 'Todos') + unsent, rows,
+      S.todos && S.todos.explanation ? ' \u2014 ' + S.todos.explanation : '', plus);
+    if (opening) todoInput(add, add.querySelector('.t'), '', function (v) { if (v) todoOp({ op: 'add', text: v }); }, true);
+  }
+  // Focus only once it is back in the document; a detached input will not take it.
+  if (carry && carry.inp.isConnected) { if (hadFocus) carry.inp.focus(); carry.moving = false; }
+  else if (carry) { carry.moving = false; dockEditing = null; }
+}
+
+// Dock edits. The dock repaints on every todos event; while an input is open it holds
+// still (dockEditing), so a push from the agent cannot eat what is being typed — except
+// the add box, which is moved into the new dock so a run of adds shows as it goes.
+var dockEditing = null, dockAddReq = false;
+function todoOp(edit) { send({ op: 'todo', id: 'todo-' + Date.now(), edit: edit }); }
+function todoInput(row, span, value, done, again) {
+  var inp = document.createElement('input');
+  inp.value = value; inp.setAttribute('enterkeyhint', 'done');
+  span.replaceWith(inp);
+  var ed = dockEditing = { add: !!again, inp: inp, moving: false };
+  var over = false;
+  function end(save, more) {
+    if (over) return;
+    var v = inp.value.replace(/\\s+/g, ' ').trim();
+    if (save) done(v);
+    // Enter in the add box: keep it open and empty for the next one. Blur closes it.
+    if (save && more && again && v) { inp.value = ''; return; }
+    over = true; dockEditing = null;
+    dockKey = null; paintDock();
+  }
+  inp.onkeydown = function (e) {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); end(true, true); }
+    else if (e.key === 'Escape') { e.preventDefault(); end(false); }
+  };
+  inp.onblur = function () { if (!ed.moving) end(true); };
+  inp.onclick = function (e) { e.stopPropagation(); };
+  inp.focus();
+}
+
 // A line the CLIENT puts in the transcript — an interrupt, a failed compaction. Shaped
 // like a message so it takes its place in the flow and survives a repaint, and rendered
 // by the same .task-note the child's own notifications use, because to a reader they are
@@ -1534,6 +1836,9 @@ function msgNode(m) {
     return wrap;
   }
   if (m.role === 'user') {
+    // Harness plumbing the model reads and nobody typed (system reminders, the tool list
+    // a compaction kept); the TUI drops these too.
+    if ((m.isMeta || m.isSynthetic) && !m.handback) return null;
     var whole = (m.blocks || []).map(function (b) { return b && b.type === 'text' ? b.text || '' : ''; }).join('');
     // Anchored: a notification IS the message. Matching the tag anywhere in the text
     // swallowed any turn that quoted it — a 30k-character compaction summary of a
@@ -1544,6 +1849,7 @@ function msgNode(m) {
       wrap.appendChild(el('div', 'meta', 'Interrupted \u00b7 What should Claude do instead?'));
       return wrap;
     }
+    if (m.handback) { wrap.appendChild(handbackNode(m.handback)); return wrap; }
     // A synthetic user turn is the harness talking to the model, not a person.
     wrap.className += ' you';
     if (m.by) wrap.appendChild(el('div', 'by', m.by));
@@ -1577,6 +1883,62 @@ function msgNode(m) {
   return wrap.firstChild ? wrap : null;
 }
 
+function isAgentCall(b) { return b && (b.name === 'Agent' || b.name === 'Task'); }
+// The Agent card a message belongs inside, if that card is on this page.
+// A message whose card is not loaded yet (above the history window) is still the
+// agent's, not the conversation's: it waits in its lane for the card to arrive.
+function laneOf(m) {
+  if (!m || !m.parentToolUseId) return null;
+  var t = S.tools[m.parentToolUseId];
+  return !t || isAgentCall(t.block) ? m.parentToolUseId : null;
+}
+function laneEl(id) {
+  var L = lanes[id] || (lanes[id] = { el: el('div', 'lane'), nodes: {}, all: false });
+  return L.el;
+}
+// The same incremental paint as paintAll, once per lane. A lane is capped to its last
+// LANE_CAP messages: a long agent run would otherwise put hundreds of cards inside one.
+// The subagent's prompt (a user turn) is the card's IN already, so it is not repeated.
+function paintLanes() {
+  var by = {};
+  var extra = [];
+  for (var k in S.stream) extra.push(S.stream[k]);
+  S.msgs.concat(extra).forEach(function (m) {
+    var id = laneOf(m);
+    if (id && !(m.role === 'user' && !m.handback && !m.notice)) (by[id] = by[id] || []).push(m);
+  });
+  Object.keys(lanes).forEach(function (id) { if (!by[id]) by[id] = []; });
+  Object.keys(by).forEach(function (id) {
+    var L = lanes[id]; laneEl(id); L = lanes[id];
+    var list = by[id], hidden = L.all ? 0 : Math.max(0, list.length - LANE_CAP);
+    if (hidden) list = list.slice(hidden);
+    var host = L.el, prev = null, live = {};
+    var more = host.querySelector(':scope > .lane-more');
+    if (hidden) {
+      if (!more) { more = el('button', 'lane-more'); more.onclick = function () { L.all = true; paintLanes(); }; }
+      more.textContent = '\u2026 ' + hidden + ' earlier step' + (hidden === 1 ? '' : 's');
+      if (host.firstChild !== more) host.insertBefore(more, host.firstChild);
+      prev = more;
+    } else if (more) host.removeChild(more);
+    list.forEach(function (m) {
+      live[m.id] = 1;
+      var n = L.nodes[m.id];
+      if (!n || n._rev !== m._rev) {
+        var made = msgNode(m);
+        if (!made) { if (n && n.parentNode) n.parentNode.removeChild(n); delete L.nodes[m.id]; return; }
+        made._rev = m._rev;
+        if (n && n.parentNode) { host.replaceChild(made, n); refold(n, made); }
+        L.nodes[m.id] = made; n = made;
+      }
+      if (prev ? prev.nextSibling !== n : host.firstChild !== n) host.insertBefore(n, prev ? prev.nextSibling : host.firstChild);
+      prev = n;
+    });
+    Object.keys(L.nodes).forEach(function (mid) {
+      if (!live[mid]) { var x = L.nodes[mid]; if (x.parentNode) x.parentNode.removeChild(x); delete L.nodes[mid]; }
+    });
+  });
+}
+
 function displayList() {
   var extra = [];
   for (var k in S.stream) extra.push(S.stream[k]);
@@ -1600,6 +1962,7 @@ function displayList() {
   var out = lead;
   function flush() { if (hold) { out = out.concat(hold); hold = null; heldApi = null; } }
   S.msgs.concat(extra).forEach(function (m) {
+    if (laneOf(m)) return;
     if (hold && m.apiId !== heldApi) flush();
     out.push(m);
     if (byAfter[m.id]) { out = out.concat(byAfter[m.id]); delete byAfter[m.id]; }
@@ -1639,6 +2002,7 @@ function paintAll() {
     if (prev ? prev.nextSibling !== n : host.firstChild !== n) host.insertBefore(n, prev ? prev.nextSibling : host.firstChild);
     prev = n;
   });
+  paintLanes();
   var live = {};
   list.forEach(function (m) { live[m.id] = 1; });
   Object.keys(nodes).forEach(function (id) {
@@ -1771,6 +2135,7 @@ function footHtml(i, lvl, st, sub) {
 }
 
 function paintChrome() {
+  paintDock();
   var i = S.info || {};
   var connected = !!opts.snapshot || !!(WS && WS.readyState === 1);
   var live = opts.snapshot ? !!i.live : connected && !['exited','gone','disconnected'].includes(i.status);
@@ -2079,6 +2444,7 @@ function connect() {
       if (m.error === 'no such session' && !S.epoch && ON_MISSING) { dead = true; try { ws.close(); } catch (err) {} return ON_MISSING(); }
       if (m.error === 'no such session' && S.epoch && ON_GONE) { dead = true; try { ws.close(); } catch (err) {} return ON_GONE(); }
       if (m.error) note(m.error);
+      else if (m.warn) note(m.warn);
       return;
     }
     if (m.op === 'event') return apply(m);

@@ -53,6 +53,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const common = require('./ccbb-common');
+const { TodoList, TODO_TOOLS, tasksDir, stripTodoBlock, hasTodoBlock } = require('./ccbb-todos');
 const { CLAUDE_DIR } = common;
 
 const MUX_DIR = path.join(process.env.CCBB_HOME || CLAUDE_DIR, 'ccbb-mux');       // logs + the daemon's address file
@@ -60,6 +61,23 @@ const MUX_DIR = path.join(process.env.CCBB_HOME || CLAUDE_DIR, 'ccbb-mux');     
 const DELTA_COALESCE_MS = 50;      // token deltas are batched to this cadence per client
 const LOG_RING = 5000;             // client events kept in memory for sinceSeq replay
 const HISTORY_SEED = 1200;         // transcript turns replayed into a --resume, newest-last
+const SUBAGENT_SEED = 200;        // records per subagent thread replayed into a --resume, newest-last
+const AGENT_CALLS = new Set(['Agent', 'Task']);
+
+// Two record lists, each already in time order, merged by timestamp. A record with no
+// timestamp keeps its place in the main list.
+function mergeByTime(main, extra) {
+  const ts = j => { const t = Date.parse(j && j.timestamp); return isNaN(t) ? null : t; };
+  const out = [];
+  let k = 0;
+  for (const j of main) {
+    const t = ts(j);
+    if (t != null) while (k < extra.length && (ts(extra[k]) || 0) <= t) out.push(extra[k++]);
+    out.push(j);
+  }
+  while (k < extra.length) out.push(extra[k++]);
+  return out;
+}
 const THINK_COALESCE_MS = 400;     // the child's thinking-token counter, batched to this
 
 // The CLI's spinner vocabulary, and the past-tense verbs it closes a turn with. The
@@ -324,6 +342,7 @@ function childEnv(extra, clean) {
   if (clean) {
     const env = {};
     for (const k of CLEAN_ENV_KEEP) if (process.env[k] != null) env[k] = process.env[k];
+    todoEnv(env);
     Object.assign(env, extra || {});
     env.CLAUDE_CODE_ENTRYPOINT = 'ccbb-mux';
     return env;
@@ -340,7 +359,24 @@ function childEnv(extra, clean) {
   // Compact at is ccbb's to set per session (see create). Inherited from a session ccbb
   // web was started inside, it would apply to every session and "Default" could not clear it.
   delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW; delete env.CCBB_COMPACT_WINDOW;
+  todoEnv(env);
   return Object.assign(env, extra || {});
+}
+
+// Newer models get no todo tool at all unless this is set (2.1.326: an allowlist of
+// older models, else CLAUDE_CODE_ENABLE_TODO_TOOLS=1). With it they get Task*, whose
+// list ccbb reads into its own (ccbb-todos). An explicit value in the environment wins.
+// The hand-back frame is a fixed preamble ending "The report follows:" and the report
+// indented two spaces under it.
+function handbackText(body) {
+  let s = String(body || '');
+  const at = s.indexOf('The report follows:\n');
+  if (at >= 0) s = s.slice(at + 'The report follows:\n'.length).replace(/^  /gm, '');
+  return s.trim();
+}
+
+function todoEnv(env) {
+  if (env.CLAUDE_CODE_ENABLE_TODO_TOOLS == null) env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1';
 }
 
 // ── AskUserQuestion ──────────────────────────────────────────────────────────
@@ -459,6 +495,8 @@ class Session {
 
     this.messages = [];               // normalized, render-ready
     this.byToolUseId = new Map();     // tool_use id → its block, for result folding
+    this.byTaskId = new Map();        // background task / agent id → its tool_use block
+    this.todos = new TodoList();      // normalized todo list (ccbb-todos)
     this.pendingCmd = null;           // a slash command whose output has not arrived
     this.lastCmd = null;              // the most recent command card, answered or not
     this._compactMeta = null;         // set by compact_boundary, claimed by the summary
@@ -502,6 +540,7 @@ class Session {
     // made. A fork reads the parent's file, which is exactly what it branched from.
     if (!opt.agent || opt.agent === 'claude') {
       if (opt.resume) this.seedHistory(opt.resume);
+      this.openTodoStore();
       this.spawn();
     }
   }
@@ -587,7 +626,11 @@ class Session {
     // transcript seeded whole would leave the live turns evicting the history they
     // were meant to continue. What a person opening a resumed session wants is the
     // end of it.
-    const seed = keep.length > HISTORY_SEED ? keep.slice(keep.length - HISTORY_SEED) : keep;
+    let seed = keep.length > HISTORY_SEED ? keep.slice(keep.length - HISTORY_SEED) : keep;
+    // The subagents' own threads, merged in by time so each lands after the Agent call
+    // that started it — reload shows the same lanes a live client watched fill.
+    const subs = this.subagentSeed(file, seed);
+    if (subs.length) seed = mergeByTime(seed, subs);
 
     this._seeding = true;
     try {
@@ -604,6 +647,8 @@ class Session {
         } catch (e) {}
       }
     } finally { this._seeding = false; }
+    this.hydrateAgentCards();
+    try { this.todos.loadClaudeTasks(this.todoTaskDir(resumeId)); } catch (e) {}
     // A boundary whose summary fell outside the tail must not tag the first live turn.
     this._compactMeta = null;
     // Nothing was emitted (emit() is a no-op while seeding), so seq is still 0 and
@@ -612,6 +657,109 @@ class Session {
     // Rendered turns, not lines read: a tool_result folds into the call above it, so
     // the file always has more entries than the transcript has messages.
     this.historyCount = this.messages.length;
+  }
+
+  // <sid>/subagents/agent-<id>.jsonl + .meta.json beside the transcript. Only threads
+  // whose Agent call is in what was seeded (or in a thread seeded before it — nested
+  // agents, hence shallowest first), each capped to its tail, each record tagged with
+  // the call it belongs to exactly as the wire tags it.
+  subagentSeed(file, seed) {
+    const dir = file.replace(/\.jsonl$/, '') + '/subagents';
+    let names;
+    try { names = fs.readdirSync(dir).filter(n => /^agent-.+\.meta\.json$/.test(n)); } catch (e) { return []; }
+    const metas = [];
+    for (const n of names) {
+      try {
+        const m = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8'));
+        if (m && m.toolUseId) metas.push({ ...m, agentId: n.slice(6, -10) });
+      } catch (e) {}
+    }
+    metas.sort((a, b) => (a.spawnDepth || 1) - (b.spawnDepth || 1));
+    const calls = (recs, into) => {
+      for (const j of recs) {
+        const c = j.message && Array.isArray(j.message.content) ? j.message.content : [];
+        for (const b of c) if (b && b.type === 'tool_use' && AGENT_CALLS.has(b.name)) into.add(b.id);
+      }
+      return into;
+    };
+    const known = calls(seed, new Set());
+    const out = [];
+    this._subMeta = new Map();
+    for (const m of metas) {
+      if (!known.has(m.toolUseId)) continue;
+      let recs = [];
+      try {
+        common.forEachLine(path.join(dir, 'agent-' + m.agentId + '.jsonl'), line => {
+          let j;
+          try { j = JSON.parse(line); } catch (e) { return; }
+          // A nested agent's report to this one is stored as a queued-command attachment
+          // here, not as the user turn the wire delivers it as.
+          const a = j.type === 'attachment' && j.attachment;
+          if (a && a.type === 'queued_command' && a.origin && a.origin.kind === 'peer') {
+            j = { type: 'user', uuid: j.uuid, timestamp: j.timestamp, isMeta: true, origin: a.origin,
+              message: { role: 'user', content: String(a.prompt || '') } };
+          }
+          if (j.type !== 'user' && j.type !== 'assistant') return;
+          if (j.isVisibleInTranscriptOnly || j.isCompactSummary) return;
+          j.parent_tool_use_id = m.toolUseId;
+          recs.push(j);
+          if (recs.length > 2 * SUBAGENT_SEED) recs = recs.slice(recs.length - SUBAGENT_SEED);
+        });
+      } catch (e) { continue; }
+      if (recs.length > SUBAGENT_SEED) recs = recs.slice(recs.length - SUBAGENT_SEED);
+      calls(recs, known);
+      this._subMeta.set(m.toolUseId, m);
+      for (const j of recs) out.push(j);
+    }
+    // Threads ran side by side: one list in time order for the merge (stable, so
+    // records sharing a timestamp keep their file order).
+    const at = j => { const t = Date.parse(j.timestamp); return isNaN(t) ? 0 : t; };
+    return out.map((j, i) => [at(j), i, j]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
+  }
+
+  // A seeded Agent card has no task events behind it — they are never on disk. Its
+  // state comes from the thread's meta (finished or not) and the call's result totals,
+  // so the header reads the same after a reload as it did live.
+  hydrateAgentCards() {
+    const metas = this._subMeta; this._subMeta = null;
+    if (!metas) return;
+    // Reports by sender. A nested agent's report reaches its caller's thread before
+    // the call's result names the agent, so it found no card when it was replayed.
+    const reports = new Map();
+    for (const e of this.messages) if (e.handback && e.handback.from) reports.set(e.handback.from, e);
+    for (const [id, m] of metas) {
+      const blk = this.byToolUseId.get(id);
+      if (!blk) continue;
+      // A nested call's result is plain text on disk, totals in a <usage> block.
+      let rm = blk.resultMeta;
+      if (!rm || typeof rm !== 'object') {
+        const txt = typeof blk.result === 'string' ? blk.result
+          : Array.isArray(blk.result) ? blk.result.map(b => b && b.text || '').join('\n') : '';
+        const num = re => { const x = re.exec(txt); return x ? Number(x[1]) : undefined; };
+        rm = { totalTokens: num(/subagent_tokens:\s*(\d+)/), totalToolUseCount: num(/tool_uses:\s*(\d+)/),
+          totalDurationMs: num(/duration_ms:\s*(\d+)/) };
+      }
+      const rep = reports.get(String(m.agentId));
+      if (rep) {
+        rep.handback.toolUseId = rep.handback.toolUseId || id;
+        if (!rm.handbackReport && rep.handback.text) rm = { ...rm, handbackReport: { text: rep.handback.text } };
+      }
+      const t = blk.task || (blk.task = {});
+      if (!t.status || t.status === 'running') {
+        // Not finished on disk and not running now: the process that ran it is gone.
+        t.status = m.finished ? (blk.bg && blk.bg.status) || 'completed' : 'stopped';
+      }
+      if (!t.taskId) t.taskId = m.agentId;
+      if (!t.type) t.type = m.agentType || rm.agentType || null;
+      t.taskType = t.taskType || 'local_agent';
+      if (t.depth == null) t.depth = m.spawnDepth || null;
+      if (t.background == null) t.background = m.requestShape === 'background';
+      if (t.tokens == null && rm.totalTokens != null) t.tokens = rm.totalTokens;
+      if (t.toolUses == null && rm.totalToolUseCount != null) t.toolUses = rm.totalToolUseCount;
+      if (t.durationMs == null && rm.totalDurationMs != null) t.durationMs = rm.totalDurationMs;
+      if (!t.result && rm.handbackReport && rm.handbackReport.text) t.result = rm.handbackReport.text;
+      this.byTaskId.set(String(m.agentId), blk);
+    }
   }
 
   spawn() {
@@ -743,10 +891,11 @@ class Session {
       op: 'snapshot', seq: this.seq, epoch: this.epoch,
       state: this.state,
       messages: w.messages,
+      todos: this.todos.toJSON(),
       pending: [...this.pending.entries()].map(([requestId, p]) => ({ requestId, ...p })),
       clients: [...this.clients].map(c => ({ label: c.label, kind: c.kind, pid: c.pid || null })),
     };
-    if (w.omitted) { snap.omitted = w.omitted; snap.omittedAfter = w.omittedAfter; }
+    if (w.omitted) { snap.omitted = w.omitted; snap.omittedAfter = w.omittedAfter; snap.gapBefore = w.gapBefore; }
     // Why it died lives only in the event ring, which a fresh attach never replays, so
     // a dead session opened with a bare "exited (code 1)". Hand over the stderr written
     // since the child last said anything else — earlier warnings are not why it died.
@@ -846,7 +995,7 @@ class Session {
   }
 
   submit(text, content, from, key) {
-    const body = content || text;
+    let body = content || text;
     // A locked session takes text from anyone attached, but a slash command only from
     // the short list that cannot change it (OWNED_SLASH_OK). A path typed at the start
     // of a message — /Users/... — is not a command, and is not refused as one.
@@ -867,12 +1016,21 @@ class Session {
     // how /cost came back labelled /usage. The invocation card made below carries the
     // name and the author outright, so there is nothing left to reclaim.
     const isSlash = typeof body === 'string' && /^\/[^/\s]/.test(body.trim());
+    // The user's todo edits since the agent last heard, as a block opening this turn.
+    const shown = typeof body === 'string' ? body : '[attachments]';
+    const batch = isSlash ? { text: null, n: 0 } : this.todos.takeBatch();
+    const pre = batch.text;
+    if (pre) body = typeof body === 'string' ? body + pre : body.concat([{ type: 'text', text: pre.trimStart() }]);
     if (!isSlash) {
       this.attribution.push({ text: typeof body === 'string' ? body : null, label: from });
       if (this.attribution.length > 64) this.attribution.shift();
     }
     const ok = this.write({ type: 'user', message: { role: 'user', content: body }, parent_tool_use_id: null });
     if (ok) { this.beginTurn(null, true); this.markRequest(''); }
+    if (ok && batch.n) {
+      if (!this.todos.ack(batch.n)) this.emit('stderr', { text: 'ccbb: todo state could not be saved; your todo edits may be sent again after a restart.' });
+      this.emitTodos();
+    }
     // The card for a slash command, made HERE rather than waited for. Over stream-json
     // the child echoes nothing when a command is submitted — no <command-name>, no
     // replay — and answers synthetically whenever it is done, which for /compact is
@@ -892,7 +1050,7 @@ class Session {
       this.pendingCmd = this.lastCmd = entry;
       this.emit('message', { message: entry, replaced: false });
     }
-    this.emit('submitted', { by: from, text: typeof body === 'string' ? body : '[attachments]', accepted: ok });
+    this.emit('submitted', { by: from, text: shown, accepted: ok });
     return ok;
   }
 
@@ -1236,18 +1394,54 @@ class Session {
     // the result lands. So this is what a client gets to show instead: the moment
     // execution really began (which is NOT when the tool_use block arrived — there were
     // three seconds between them in the probe) and a one-line description of it.
+    // Progress and patches for a running task (agent or background shell). Kept ON the
+    // block as blk.task so a late attach sees the live activity line and counters.
+    if (m.subtype === 'task_progress' || m.subtype === 'task_updated') {
+      const blk = this.taskBlock(m);
+      if (!blk) return;
+      const t = blk.task || (blk.task = { status: 'running' });
+      if (m.subtype === 'task_progress') {
+        if (m.description) t.activity = m.description;
+        if (m.last_tool_name) t.lastTool = m.last_tool_name;
+        this.taskUsage(t, m.usage);
+      } else {
+        const pt = m.patch || {};
+        if (pt.status) t.status = pt.status;
+        if (pt.end_time) t.endedAt = pt.end_time;
+      }
+      return this.emit('task_update', { toolUseId: blk.id, task: t });
+    }
+    if (m.subtype === 'background_tasks_changed') return;   // the per-task events carry the same state
     if (m.subtype === 'task_started' || m.subtype === 'task_notification') {
       // A BACKGROUNDED call answered its tool_result at launch and settled minutes ago;
       // this notification is the only word on what it actually did. Recorded ON the
       // block, not merely broadcast, because an event is gone by the time somebody
       // attaches — and a client that joined late would show the launch message as the
       // outcome forever.
-      const blk = m.tool_use_id ? this.byToolUseId.get(m.tool_use_id) : null;
-      if (blk && m.subtype === 'task_notification' && blk.status !== 'running')
-        blk.bg = { status: m.status || 'completed', description: m.description || m.summary || '' };
-      return this.emit('tool_run', { toolUseId: m.tool_use_id || null, taskId: m.task_id || null,
+      const blk = this.taskBlock(m);
+      // An agent's summary is now a pointer ("report was delivered to you as a
+      // message…"); the report itself is handback_report.text.
+      const report = m.handback_report && m.handback_report.text || '';
+      const desc = report || (m.handback ? '' : m.summary) || m.description || '';
+      if (blk) {
+        const t = blk.task || (blk.task = {});
+        if (m.subtype === 'task_started') {
+          Object.assign(t, { taskId: m.task_id || null, status: 'running', startedAt: Date.now(),
+            type: m.subagent_type || null, taskType: m.task_type || null,
+            depth: m.spawn_depth || null, background: !!m.is_backgrounded, activity: m.description || '' });
+        } else {
+          t.status = m.status || 'completed';
+          t.endedAt = t.endedAt || Date.now();
+          if (report) t.result = report;
+          if (m.output_file) t.outputFile = m.output_file;
+          this.taskUsage(t, m.usage);
+          if (blk.status !== 'running') blk.bg = { status: t.status, description: desc };
+        }
+        this.emit('task_update', { toolUseId: blk.id, task: t });
+      }
+      return this.emit('tool_run', { toolUseId: m.tool_use_id || (blk && blk.id) || null, taskId: m.task_id || null,
         phase: m.subtype === 'task_started' ? 'started' : 'finished',
-        description: m.description || m.summary || '', taskType: m.task_type || null,
+        description: desc, taskType: m.task_type || null,
         status: m.status || null, backgrounded: !!m.is_backgrounded });
     }
     // The seam a compaction leaves. What follows it on the wire is one synthetic user
@@ -1257,6 +1451,56 @@ class Session {
     // turn is tagged from here.
     if (m.subtype === 'compact_boundary') this._compactMeta = m.compact_metadata || {};
     return this.emit('system', { subtype: m.subtype, body: m });
+  }
+
+  // The block a task event belongs to: by tool_use_id when the event names one
+  // (task_started/progress/notification), else by the task id it was started under.
+  taskBlock(m) {
+    let blk = m.tool_use_id ? this.byToolUseId.get(m.tool_use_id) : null;
+    if (blk && m.task_id) this.byTaskId.set(String(m.task_id), blk);
+    if (!blk && m.task_id) blk = this.byTaskId.get(String(m.task_id)) || null;
+    return blk;
+  }
+  taskUsage(t, u) {
+    if (!u) return;
+    if (u.total_tokens != null) t.tokens = u.total_tokens;
+    if (u.tool_uses != null) t.toolUses = u.tool_uses;
+    if (u.duration_ms != null) t.durationMs = u.duration_ms;
+  }
+  // The task dir the CHILD uses: its list id and config dir come from the env it is
+  // actually given (cleanEnv drops the daemon's), as does whether Task* is on at all.
+  todoTaskDir(sid) {
+    const e = childEnv(this.opt.env, this.opt.cleanEnv);
+    if (e.CLAUDE_CODE_ENABLE_TODO_TOOLS === '0' || e.CLAUDE_CODE_ENABLE_TASKS === 'false') return null;
+    return tasksDir(e.CLAUDE_CODE_TASK_LIST_ID || sid || this.id, e.CLAUDE_CONFIG_DIR);
+  }
+  static todoStoreFile(id) { return path.join(MUX_DIR, 'todos', encodeURIComponent(String(id)).replace(/\./g, '%2E') + '.json'); }
+  emitTodos() { this.emit('todos', { todos: this.todos.toJSON() }); }
+  // The session's own list file, and — for Claude with Task* on — the native task dir
+  // user edits write through to. Codex and TodoWrite sessions get ccbb-only user items.
+  openTodoStore() {
+    const file = Session.todoStoreFile(this.id);
+    if (this.agent !== 'codex') this.todos.taskDir = this.todoTaskDir(this.id);
+    try {
+      // A fork starts from its parent's list and, for Task*, a copy of its task files
+      // (the child writes the fork's own list id from here on).
+      if (this.opt.fork && this.opt.resume) {
+        const parent = String(this.opt.resume);
+        TodoList.cloneStore(Session.todoStoreFile(this.agent === 'codex' && !parent.startsWith('codex:') ? 'codex:' + parent : parent), file);
+        const from = this.agent !== 'codex' && this.todoTaskDir(parent), to = this.todos.taskDir;
+        if (from && to && from !== to && fs.existsSync(from) && !fs.existsSync(to)) {
+          fs.mkdirSync(to, { recursive: true, mode: 0o700 });
+          for (const n of fs.readdirSync(from)) if (/^(\d{1,9}\.json|\.highwatermark)$/.test(n)) fs.copyFileSync(path.join(from, n), path.join(to, n));
+        }
+      }
+      this.todos.attach(file);
+      if (this.todos.taskDir) this.todos.loadClaudeTasks(this.todos.taskDir);
+    } catch (e) {}
+  }
+  todoEdit(m, from) {
+    const r = this.todos.edit(m, from);
+    if (r.ok) this.emitTodos();
+    return r;
   }
 
   // An invocation nobody answered. /usage, /context and their kind are drawn by the CLI
@@ -1308,6 +1552,26 @@ class Session {
   //     tool call is one card with a status, not two disconnected messages.
   //   • parent_tool_use_id ≠ null means a subagent — kept, tagged, and left for
   //     the client to nest or collapse.
+  trimMessages() {
+    const MAIN = 8000, SUB = 4000;
+    let nSub = this._nSub || 0;
+    let needSub = nSub - SUB, over = this.messages.length - nSub - MAIN;
+    if (needSub <= 0 && over <= 0) return;
+    // One forward pass, in place. An evicted message takes with it every later message
+    // that hangs off a card in it (cascading: messages are in order), so no subagent
+    // thread outlives the Agent card that anchors its lane.
+    const drop = new Set(), ms = this.messages;
+    let k = 0;
+    for (let i = 0; i < ms.length; i++) {
+      const x = ms[i], sub = !!x.parentToolUseId;
+      const out = (sub && drop.has(x.parentToolUseId)) || (sub ? needSub > 0 : over > 0);
+      if (!out) { ms[k++] = x; continue; }
+      if (sub) { needSub--; nSub--; } else over--;
+      for (const b of x.blocks || []) if (b.type === 'tool_use') drop.add(b.id);
+    }
+    ms.length = k;
+    this._nSub = nSub;
+  }
   onModelMessage(m, role) {
     // Through the first turn every message is a chance the transcript now exists, or has
     // a title: write the -n name to it, or take the one Claude generated, without waiting
@@ -1330,6 +1594,13 @@ class Session {
           // tool_use_result on the wire, toolUseResult in the transcript file. Read
           // both or a seeded card loses the rich result the renderers key off.
           blk.resultMeta = m.tool_use_result || m.toolUseResult || null;
+          // An async agent's id, so its task events and hand-back find this card even
+          // when the task_started that would have said so was never on disk.
+          if (blk.resultMeta && blk.resultMeta.agentId) this.byTaskId.set(String(blk.resultMeta.agentId), blk);
+          // A subagent's TodoWrite is its own scratch list, not the session's (Task* is
+          // one shared list, so those still count).
+          if (TODO_TOOLS.has(blk.name) && !(blk.name === 'TodoWrite' && blk.parentToolUseId)
+            && this.todos.applyClaude(blk, this._seeding ? m.timestamp : null)) this.emitTodos();
           this.emit('tool_end', { toolUseId: b.tool_use_id, name: blk.name, status: blk.status,
             result: blk.result, meta: blk.resultMeta, parentToolUseId: blk.parentToolUseId || null });
         }
@@ -1350,6 +1621,23 @@ class Session {
       hist: !!this._seeding,
       by: null, blocks: [], command: null,
     };
+
+    // A subagent's report, delivered as a synthetic user turn (origin.kind 'peer'; on
+    // disk an isMeta user record with the same origin). Not something anyone typed:
+    // tagged with the card it answers, and the report recorded on that card.
+    const origin = m.origin;
+    if (role === 'user' && origin && origin.kind === 'peer') {
+      const from = String(origin.senderTaskId || origin.from || '');
+      const blk = from ? this.byTaskId.get(from) : null;
+      const report = handbackText(origin.body);
+      entry.handback = { from, name: origin.name || null, toolUseId: blk ? blk.id : null, text: report };
+      if (blk) {
+        const t = blk.task || (blk.task = {});
+        t.result = report;
+        if (!t.status || t.status === 'running') t.status = 'completed';
+        if (!this._seeding) this.emit('task_update', { toolUseId: blk.id, task: t });
+      }
+    }
 
     // The compaction summary itself. Kept — it is the only record of everything that
     // was dropped — but tagged, so a client draws the seam and the text sits behind it
@@ -1438,14 +1726,18 @@ class Session {
     // A command's echo is not a turn somebody typed, and slash commands no longer enter
     // the FIFO at all — falling through here would shift a real turn's entry off it and
     // hand that turn's name to a command.
-    if (role === 'user' && m.isReplay && !entry.command) {
+    if (role === 'user' && m.isReplay && !entry.command && !entry.handback) {
       const i = this.attribution.findIndex(a => a.text != null && a.text === msg.content);
       if (i >= 0) { entry.by = this.attribution[i].label; this.attribution.splice(i, 1); }
       else if (this.attribution.length) entry.by = this.attribution.shift().label;
     }
 
     for (const b of content) {
-      if (b.type === 'text') entry.blocks.push({ type: 'text', text: b.text });
+      if (b.type === 'text' && role === 'user' && hasTodoBlock(b.text)) {
+        const t = stripTodoBlock(b.text); entry.todoSync = true;
+        if (t) entry.blocks.push({ type: 'text', text: t });
+      }
+      else if (b.type === 'text') entry.blocks.push({ type: 'text', text: b.text });
       else if (b.type === 'thinking') entry.blocks.push({ type: 'thinking', text: b.thinking || b.text || '' });
       else if (b.type === 'image') entry.blocks.push({ type: 'image', source: b.source });
       else if (b.type === 'tool_use') {
@@ -1463,10 +1755,12 @@ class Session {
     // The streaming path already built this message block-by-block; replace it in
     // place so the final, authoritative copy wins over the accumulated deltas.
     const at = this.messages.findIndex(x => x.id === entry.id);
-    if (at >= 0) this.messages[at] = entry; else this.messages.push(entry);
+    if (at >= 0) this.messages[at] = entry; else { this.messages.push(entry); if (entry.parentToolUseId) this._nSub = (this._nSub || 0) + 1; }
     // Roomy enough that a seeded history (HISTORY_SEED) plus a long live session do
     // not push each other out: the cap exists to bound memory, not to age turns out.
-    if (this.messages.length > 8000) this.messages.splice(0, this.messages.length - 8000);
+    // Subagents' threads have their own budget, so hydrated lanes evict each other
+    // (oldest first) rather than the main conversation and the Agent cards they hang off.
+    this.trimMessages();
 
     this.flushDelta();
     this.emit('message', { message: entry, replaced: at >= 0 });
@@ -2089,6 +2383,7 @@ class Mux {
     if (!s) return reply({ error: 'not attached' });
     switch (m.op) {
       case 'submit':   return reply({ ok: await s.submit(m.text, m.content, client.label) });
+      case 'todo':     return reply(s.todoEdit(m.edit || {}, client.label));
       case 'answer': {
         // One entry point for all three request kinds so a client never has to
         // know the CLI's response envelopes.

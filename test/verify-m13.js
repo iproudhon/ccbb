@@ -240,7 +240,7 @@ test('cleanEnv: the child gets the given env and the basics, nothing of the serv
   assert(files.some(t => t.includes(LEAK)), 'a non-cleanEnv child inherits the server env');
   const { childEnv } = require('../ccbb-mux');
   const e = childEnv({ X: '1' }, true);
-  assert.deepEqual(Object.keys(e).filter(k => !['HOME', 'PATH', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'CLAUDE_CONFIG_DIR'].includes(k)).sort(), ['CLAUDE_CODE_ENTRYPOINT', 'X']);
+  assert.deepEqual(Object.keys(e).filter(k => !['HOME', 'PATH', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'CLAUDE_CONFIG_DIR'].includes(k)).sort(), ['CLAUDE_CODE_ENABLE_TODO_TOOLS', 'CLAUDE_CODE_ENTRYPOINT', 'X']);
 });
 
 test('a locked session refuses mode, model, stop, resume and fork without its key', async () => {

@@ -41,7 +41,7 @@ class CodexSocket extends EventEmitter {
       const p = this.pending.get(m.id);
       if (!p) return;
       this.pending.delete(m.id); clearTimeout(p.timer);
-      if (m.error) p.reject(new Error(m.error.message || 'Codex request failed')); else p.resolve(m.result);
+      if (m.error) p.reject(Object.assign(new Error(m.error.message || 'Codex request failed'), { refused: true })); else p.resolve(m.result);
     });
     this.ws.on('error', () => {});
     this.ws.on('close', () => {
@@ -164,6 +164,7 @@ class CodexSession extends Session {
     this._seeding = true;
     this.loadTurns(result.thread.turns || []);
     this._seeding = false;
+    this.openTodoStore();
     this.rpc.on('message', m => {
       try { this.onRpc(m); } catch(e) {
         this.emit('stderr',{text:'Codex event could not be decoded: '+e.message});
@@ -212,7 +213,8 @@ class CodexSession extends Session {
     }
     this.deltaItems.delete(key);
     const m = normalizeItem(item, turnId, hist);
-    if(item.type === 'userMessage' && item.clientId) {m.by=this.inputAuthors.get(item.clientId) || null;}
+    if(item.type === 'userMessage' && item.clientId) {m.by=this.inputAuthors.get(item.clientId) || null;
+      if (this.todoInFlight && this.todoInFlight.clientId === item.clientId) { const n = this.todoInFlight.n; this.todoInFlight = null; this.ackTodos(n); }}
     const old = this.messages.findIndex(x => x.id === m.id);
     if (old < 0) this.messages.push(m); else this.messages[old] = m;
     if (this.messages.length > 8000) {
@@ -280,8 +282,13 @@ class CodexSession extends Session {
         this.thread.name = p.threadName ?? p.name ?? null;
         if (this.setTitle(codexTitle(this.thread, ''))) this.emit('init', { state: this.state });
       }
-    } else if (m.method === 'turn/plan/updated' || m.method === 'turn/diff/updated') {
-      this.put({ id: m.method, type: 'plan', text: p.diff || (p.plan || []).map(x => x.status + ': ' + x.step).join('\n') }, p.turnId);
+    } else if (m.method === 'turn/plan/updated') {
+      // The checklist, structured, into the session's todo list; the transcript keeps
+      // a text copy per turn so the plan's history stays readable in place.
+      if (this.todos.applyCodexPlan(p)) this.emitTodos();
+      this.put({ id: m.method, type: 'plan', text: (p.explanation ? p.explanation + '\n' : '') + (p.plan || []).map(x => x.status + ': ' + x.step).join('\n') }, p.turnId);
+    } else if (m.method === 'turn/diff/updated') {
+      this.put({ id: m.method, type: 'turnDiff', text: p.diff || '' }, p.turnId);
     } else if (m.method === 'thread/status/changed') {
       this.state.status = p.status.type === 'active' ? 'busy' : p.status.type === 'idle' ? 'idle' : 'disconnected'; this.emitStatus();
     } else if (m.method === 'error') this.emit('stderr', { text: p.error && p.error.message || 'Codex error' });
@@ -349,12 +356,20 @@ class CodexSession extends Session {
     const next = this.queue.shift();
     try {
       // Native clients can start between this check and turn/start. The server is authoritative.
-      const clientId=crypto.randomUUID();this.inputAuthors.set(clientId,next.from);
+      // The user's todo edits open the turn; pending drops them only once turn/start
+      // is accepted, so a refused start, an interrupt or a disconnect keeps them.
+      var batch = this.todos.takeBatch();
+      var clientId=crypto.randomUUID();this.inputAuthors.set(clientId,next.from);
       if(this.inputAuthors.size > 100)this.inputAuthors.delete(this.inputAuthors.keys().next().value);
-      const r = await this.rpc.request('turn/start', { threadId: this.nativeId, clientUserMessageId:clientId, input: [{ type: 'text', text: next.text, text_elements: [] }],
+      const r = await this.rpc.request('turn/start', { threadId: this.nativeId, clientUserMessageId:clientId, input: [{ type: 'text', text: next.text + (batch.text || ''), text_elements: [] }],
         ...(this.nextModel ? { model: this.nextModel } : {}), ...(this.opt.effort ? { effort: this.opt.effort } : {}) });
       if (r.turn && r.turn.status === 'inProgress' && !this.completedTurns.has(r.turn.id)) this.activeTurn = r.turn.id;
+      if (batch.n) this.ackTodos(batch.n);
     } catch (e) {
+      // No answer (timeout, disconnect): the turn may have started after all. Its user
+      // message echoing back with this client id settles that (put()); until then the
+      // edits stay pending, so a start that never happened still delivers them later.
+      if (batch.n && !e.refused) this.todoInFlight = { clientId, n: batch.n };
       this.queue = []; // An uncertain start must not trigger another queued turn.
       throw e;
     } finally {
@@ -363,6 +378,10 @@ class CodexSession extends Session {
         this.drain().catch(e => this.emit('stderr', {text:e.message}));
       }
     }
+  }
+  ackTodos(n) {
+    if (!this.todos.ack(n)) this.emit('stderr', { text: 'ccbb: todo state could not be saved; your todo edits may be sent again after a restart.' });
+    this.emitTodos();
   }
   async steer(text) {
     if (!this.activeTurn) throw new Error('No active turn to steer');

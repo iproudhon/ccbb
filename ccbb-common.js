@@ -1305,24 +1305,38 @@ function liteMessage(m) {
 }
 
 // The head and tail of a mux message list, results elided, with where the gap sits.
+// Counted in top-level messages: a subagent's own messages (parentToolUseId) are drawn
+// inside its Agent card, not as rows, so they ride along with the window they fall in
+// rather than crowding the conversation out of it.
+const isTop = m => !(m && m.parentToolUseId);
 function windowMessages(messages, win) {
-  const n = messages.length;
-  if (n <= win.head + win.tail) return { messages: messages.map(liteMessage), omitted: 0 };
+  const tops = [];
+  messages.forEach((m, i) => { if (isTop(m)) tops.push(i); });
+  if (tops.length <= win.head + win.tail) return { messages: messages.map(liteMessage), omitted: 0 };
+  const cut = tops[win.head], resume = tops[tops.length - win.tail];
   return {
-    messages: messages.slice(0, win.head).concat(messages.slice(n - win.tail)).map(liteMessage),
-    omitted: n - win.head - win.tail,
-    omittedAfter: win.head ? messages[win.head - 1].id : null,
+    messages: messages.slice(0, cut).concat(messages.slice(resume)).map(liteMessage),
+    omitted: tops.length - win.head - win.tail,
+    omittedAfter: win.head ? messages[tops[win.head - 1]].id : null,
+    // The first top-level message after the gap. Not "whatever follows omittedAfter":
+    // a subagent's messages can sit there, and a history fetch bounded by one is empty.
+    gapBefore: messages[resume].id,
   };
 }
 
-// Up to `limit` messages just above `before` and below `after` (the window's head).
-// Ids rather than indices: the mux's list is capped and evicts from the front.
+// Up to `limit` top-level messages just above `before` and below `after` (the window's
+// head), with the subagent messages among them. Ids rather than indices: the mux's list
+// is capped and evicts from the front.
 function sliceMessages(messages, after, before, limit) {
   const b = messages.findIndex(x => x.id === before);
   if (b < 0) return { before, messages: [], remaining: 0 };
   const a = after ? messages.findIndex(x => x.id === after) + 1 : 0;
-  const from = Math.max(a, b - Math.max(1, limit | 0));
-  return { before, messages: messages.slice(from, b).map(liteMessage), remaining: Math.max(0, from - a) };
+  let from = b, n = 0;
+  const want = Math.max(1, limit | 0);
+  while (from > a && n < want) { from--; if (isTop(messages[from])) n++; }
+  let remaining = 0;
+  for (let i = a; i < from; i++) if (isTop(messages[i])) remaining++;
+  return { before, messages: messages.slice(from, b).map(liteMessage), remaining };
 }
 
 function messageToolResult(messages, toolUseId) {

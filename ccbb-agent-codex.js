@@ -4,6 +4,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const readline = require('readline');
 const { periodKey } = require('./ccbb-common');
+const { stripTodoBlock, hasTodoBlock } = require('./ccbb-todos');
 const path = require('path');
 const execFile = require('util').promisify(require('child_process').execFile);
 
@@ -467,8 +468,11 @@ function normalizeItem(item, turnId, hist = false) {
   switch (item.type) {
     case 'userMessage':
       m.role = 'user';
-      m.blocks = (item.content || []).map(x => x.type === 'text' ? { type: 'text', text: x.text } : { type: 'text', text: '[' + x.type + ']' }); break;
+      m.blocks = (item.content || []).map(x => x.type === 'text' ? { type: 'text', text: stripTodoBlock(x.text) } : { type: 'text', text: '[' + x.type + ']' }).filter(b => b.text);
+      if ((item.content || []).some(x => x.type === 'text' && hasTodoBlock(x.text))) m.todoSync = true;
+      break;
     case 'agentMessage': case 'plan': m.blocks = [{ type: 'text', text: item.text || '' }]; break;
+    case 'turnDiff': m.blocks = [{ type: 'tool_use', id: item.id, name: 'Codex diff', input: {}, status: 'done', result: item.text || '' }]; break;
     case 'reasoning': m.blocks = [{ type: 'thinking', text: (item.summary || item.content || []).map(text).join('\n') }]; break;
     case 'commandExecution':
       m.blocks = [{ type: 'tool_use', id: item.id, name: 'Codex command', input: { command: item.command, cwd: item.cwd },
@@ -573,7 +577,7 @@ async function historyView(id, q) {
   if (q.has('tool')) return { op: 'tool_result', ...common.messageToolResult(snap.messages, q.get('tool')) };
   if (q.has('before')) return { op: 'history', ...common.sliceMessages(snap.messages, q.get('after') || null, q.get('before'), Number(q.get('limit')) || 25) };
   const w = common.windowMessages(snap.messages, win);
-  return { ...snap, messages: w.messages, ...(w.omitted ? { omitted: w.omitted, omittedAfter: w.omittedAfter } : {}) };
+  return { ...snap, messages: w.messages, ...(w.omitted ? { omitted: w.omitted, omittedAfter: w.omittedAfter, gapBefore: w.gapBefore } : {}) };
 }
 
 async function renameCodexThread(id, name, rpc = new CodexRpc()) {
